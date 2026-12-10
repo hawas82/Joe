@@ -14,7 +14,9 @@ Skrypt w czystym Pythonie (bez zewnętrznych zależności) oraz workflow **GitHu
    Wysłane emisje są zapisywane w [`state/notified.json`](state/notified.json) (bez żadnych adresów e-mail ani danych osobowych). Jeśli ta sama emisja wisi w EPG przez 5 dni lub przesunie się o kilka minut (±15 min), nie dostaniesz powtórnego maila. Powtórki o innej godzinie lub na innym kanale wywołają nowy alert.
 4. **E-mail + plik `.ics`**:
    Wszystkie nowo znalezione emisje trafiają w **jednej zbiorczej wiadomości** (tekst + HTML) z załącznikiem **`emisje-tv.ics`** i przypomnieniem 30 minut przed seansem — jednym kliknięciem dodasz emisję do Kalendarza Google / Apple / Outlooka.
-5. **Bezpieczeństwo transakcyjne i ochrona przed wyłączeniem crona**:
+5. **Cotygodniowy raport statusowy (heartbeat co 7 dni)**:
+   Nawet jeśli przez 7 dni nie pojawi się żadne nowe trafienie, skrypt wyśle krótki e-mail statusowy potwierdzający, że monitor nadal działa poprawnie (ze statystykami z `epg.ovh`, bez załącznika `.ics`). Wysłanie alertu o nowej emisji resetuje 7-dniowy licznik. Interwał możesz zmienić w [`watchlist.json`](watchlist.json) przez pole `"heartbeat_days"` (lub ustawić `0`, aby wyłączyć raporty).
+6. **Bezpieczeństwo transakcyjne i ochrona przed wyłączeniem crona**:
    Plik `state/notified.json` jest aktualizowany dopiero **po** udanej wysyłce SMTP. Dodatkowo w publicznych repozytoriach GitHub wyłącza harmonogram po 60 dniach braku commitów — krok *keepalive* automatycznie odświeża aktywność workflow bez zaśmiecania historii pustymi commitami.
 
 ---

@@ -2,6 +2,7 @@
   "epg_url": "https://epg.ovh/pltv.gz",
   "timezone": "Europe/Warsaw",
   "retention_days": 30,
+  "heartbeat_days": 7,
   "items": [
     {
       "id": "czekajac-na-joe",

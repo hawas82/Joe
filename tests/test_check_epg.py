@@ -422,6 +422,274 @@ class EmailAndTransactionTests(unittest.TestCase):
                 send_mock.assert_called_once()
                 saved = json.loads(state_path.read_text(encoding="utf-8"))
                 self.assertEqual(len(saved["notified"]), 1)
+                self.assertIsNotNone(saved["last_alert_at"])
+
+
+class HeartbeatTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.smtp = check_epg.load_smtp_config(
+            {
+                "SMTP_USER": "sender@example.com",
+                "SMTP_PASSWORD": "app-password",
+            }
+        )
+        self.stats = check_epg.EpgStats(
+            source="https://epg.ovh/pltv.gz",
+            channels_count=796,
+            programmes_count=109952,
+            min_start_utc=datetime(2026, 12, 9, 0, 0, tzinfo=timezone.utc),
+            max_start_utc=datetime(2026, 12, 14, 23, 0, tzinfo=timezone.utc),
+            last_modified="Thu, 10 Dec 2026 15:20:44 GMT",
+        )
+
+    def test_load_watchlist_heartbeat_days_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = Path(tmpdir) / "watchlist.json"
+            base = {
+                "epg_url": "https://epg.ovh/pltv.gz",
+                "timezone": "Europe/Warsaw",
+                "retention_days": 30,
+                "items": [{"id": "x", "title_patterns": ["foo"]}],
+            }
+
+            wl.write_text(json.dumps(base), encoding="utf-8")
+            self.assertEqual(check_epg.load_watchlist(wl).heartbeat_days, 7)
+
+            wl.write_text(json.dumps({**base, "heartbeat_days": 0}), encoding="utf-8")
+            self.assertEqual(check_epg.load_watchlist(wl).heartbeat_days, 0)
+
+            wl.write_text(json.dumps({**base, "heartbeat_days": 14}), encoding="utf-8")
+            self.assertEqual(check_epg.load_watchlist(wl).heartbeat_days, 14)
+
+            wl.write_text(json.dumps({**base, "heartbeat_days": -1}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                check_epg.load_watchlist(wl)
+
+    def test_is_heartbeat_due_calendar_days_and_alert_suppression(self) -> None:
+        fresh_state = {"version": 1, "last_alert_at": None, "last_heartbeat_at": None, "notified": {}}
+        day0 = datetime(2026, 12, 10, 17, 45, tzinfo=timezone.utc)  # 18:45 CET (28 min late cron)
+
+        # Fresh state -> due when enabled, never due when disabled (0)
+        self.assertTrue(
+            check_epg.is_heartbeat_due(
+                fresh_state, now_utc=day0, tz_name="Europe/Warsaw", heartbeat_days=7
+            )
+        )
+        self.assertFalse(
+            check_epg.is_heartbeat_due(
+                fresh_state, now_utc=day0, tz_name="Europe/Warsaw", heartbeat_days=0
+            )
+        )
+
+        # 6 days later -> not due yet
+        state_hb = {
+            "version": 1,
+            "last_alert_at": None,
+            "last_heartbeat_at": day0.isoformat(),
+            "notified": {},
+        }
+        day6 = datetime(2026, 12, 16, 17, 17, tzinfo=timezone.utc)
+        self.assertFalse(
+            check_epg.is_heartbeat_due(
+                state_hb, now_utc=day6, tz_name="Europe/Warsaw", heartbeat_days=7
+            )
+        )
+
+        # 7 calendar days later, even 28 min earlier (6d 23h 32m elapsed) -> due!
+        day7_earlier = datetime(2026, 12, 17, 17, 17, tzinfo=timezone.utc)
+        self.assertTrue(
+            check_epg.is_heartbeat_due(
+                state_hb, now_utc=day7_earlier, tz_name="Europe/Warsaw", heartbeat_days=7
+            )
+        )
+
+        # Recent real alert 3 days ago suppresses heartbeat even if last_heartbeat_at was 10 days ago
+        state_recent_alert = {
+            "version": 1,
+            "last_alert_at": (day7_earlier - timedelta(days=3)).isoformat(),
+            "last_heartbeat_at": (day7_earlier - timedelta(days=10)).isoformat(),
+            "notified": {},
+        }
+        self.assertFalse(
+            check_epg.is_heartbeat_due(
+                state_recent_alert, now_utc=day7_earlier, tz_name="Europe/Warsaw", heartbeat_days=7
+            )
+        )
+
+    def test_build_heartbeat_email_no_attachment_and_existing_matches(self) -> None:
+        msg = check_epg.build_heartbeat_email(self.stats, SAMPLE_CONFIG, smtp=self.smtp)
+        parsed = BytesParser(policy=policy.default).parsebytes(msg.as_bytes())
+        self.assertEqual(
+            parsed["Subject"],
+            "[TV Monitor] Raport tygodniowy — skrypt działa (brak nowych emisji)",
+        )
+        self.assertEqual(list(parsed.iter_attachments()), [])
+        plain_body = parsed.get_body(preferencelist=("plain",)).get_content()
+        self.assertIn("796", plain_body)
+        self.assertIn("109952", plain_body)
+        self.assertIn("Nowe trafienia:   0", plain_body)
+
+        existing = check_epg.BroadcastMatch(
+            item_id="czekajac-na-joe",
+            item_name="Czekając na Joe",
+            channel_id="Film Mania",
+            channel_name="Film Mania",
+            title="Czekając na Joe",
+            matched_title="Czekając na Joe",
+            start_utc=datetime(2026, 12, 14, 20, 0, tzinfo=timezone.utc),
+            stop_utc=datetime(2026, 12, 14, 21, 50, tzinfo=timezone.utc),
+            year=2003,
+            category="dokument",
+            country="UK",
+            desc="Opis",
+            match_reason="title",
+        )
+        msg_with_existing = check_epg.build_heartbeat_email(
+            self.stats, SAMPLE_CONFIG, smtp=self.smtp, all_matches=[existing]
+        )
+        parsed2 = BytesParser(policy=policy.default).parsebytes(msg_with_existing.as_bytes())
+        self.assertIn(
+            "Nadchodzące emisje już wcześniej zgłoszone",
+            parsed2.get_body(preferencelist=("plain",)).get_content(),
+        )
+        self.assertIn(
+            "Film Mania",
+            parsed2.get_body(preferencelist=("html",)).get_content(),
+        )
+
+    def test_heartbeat_transactional_safety_and_lifecycle(self) -> None:
+        future_start = datetime.now(timezone.utc) + timedelta(days=2)
+        start_str = f"{future_start:%Y%m%d%H%M%S} +0000"
+        stop_str = f"{(future_start + timedelta(hours=2)):%Y%m%d%H%M%S} +0000"
+
+        empty_epg = gzip.compress(make_xmltv(""))
+        matching_epg = gzip.compress(
+            make_xmltv(
+                f'<programme start="{start_str}" stop="{stop_str}" channel="Film Mania">'
+                "<title lang=\"pl\">Czekając na Joe</title><date>2003</date></programme>"
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            watchlist_path = tmp / "watchlist.json"
+            state_path = tmp / "notified.json"
+            empty_epg_path = tmp / "empty.xml.gz"
+            match_epg_path = tmp / "match.xml.gz"
+
+            watchlist_path.write_text(
+                json.dumps(
+                    {
+                        "epg_url": "https://epg.ovh/pltv.gz",
+                        "timezone": "Europe/Warsaw",
+                        "retention_days": 30,
+                        "heartbeat_days": 7,
+                        "items": [
+                            {
+                                "id": "czekajac-na-joe",
+                                "name": "Czekając na Joe",
+                                "title_patterns": ["czekajac na joe"],
+                                "desc_keywords": [],
+                                "years": [2003],
+                                "channels": [],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            seeded_state = {
+                "last_alert_at": "2026-11-01T17:00:00+00:00",
+                "last_heartbeat_at": None,
+                "notified": {
+                    "czekajac-na-joe|film mania|20990101T2000Z": {
+                        "item_id": "czekajac-na-joe",
+                        "channel": "Film Mania",
+                        "channel_norm": "film mania",
+                        "start_utc": "2099-01-01T20:00:00+00:00",
+                    }
+                },
+                "version": 1,
+            }
+            initial_state_text = json.dumps(seeded_state, indent=2, sort_keys=True) + "\n"
+            state_path.write_text(initial_state_text, encoding="utf-8")
+            empty_epg_path.write_bytes(empty_epg)
+            match_epg_path.write_bytes(matching_epg)
+
+            env = {"SMTP_USER": "user@example.com", "SMTP_PASSWORD": "secret"}
+            with mock.patch.dict(check_epg.os.environ, env, clear=False):
+                # 1. Failing send_email during heartbeat must NOT modify state
+                with mock.patch.object(
+                    check_epg, "send_email", side_effect=RuntimeError("SMTP down")
+                ):
+                    with self.assertRaises(RuntimeError):
+                        check_epg.main(
+                            [
+                                "--watchlist",
+                                str(watchlist_path),
+                                "--state",
+                                str(state_path),
+                                "--epg-file",
+                                str(empty_epg_path),
+                            ]
+                        )
+                self.assertEqual(state_path.read_text(encoding="utf-8"), initial_state_text)
+
+                # 2. Successful heartbeat sends email without attachment & saves last_heartbeat_at
+                with mock.patch.object(check_epg, "send_email") as send_mock:
+                    rc = check_epg.main(
+                        [
+                            "--watchlist",
+                            str(watchlist_path),
+                            "--state",
+                            str(state_path),
+                            "--epg-file",
+                            str(empty_epg_path),
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                send_mock.assert_called_once()
+                sent_msg = send_mock.call_args.args[0]
+                self.assertEqual(list(sent_msg.iter_attachments()), [])
+                after_hb = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertIsNotNone(after_hb["last_heartbeat_at"])
+                self.assertEqual(after_hb["last_alert_at"], "2026-11-01T17:00:00+00:00")
+                self.assertIn("czekajac-na-joe|film mania|20990101T2000Z", after_hb["notified"])
+
+                # 3. Subsequent run right after heartbeat sends NO email and keeps state intact
+                state_after_hb_text = state_path.read_text(encoding="utf-8")
+                with mock.patch.object(check_epg, "send_email") as send_mock:
+                    rc = check_epg.main(
+                        [
+                            "--watchlist",
+                            str(watchlist_path),
+                            "--state",
+                            str(state_path),
+                            "--epg-file",
+                            str(empty_epg_path),
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                send_mock.assert_not_called()
+                self.assertEqual(state_path.read_text(encoding="utf-8"), state_after_hb_text)
+
+                # 4. Real match alert updates last_alert_at while preserving last_heartbeat_at
+                with mock.patch.object(check_epg, "send_email") as send_mock:
+                    rc = check_epg.main(
+                        [
+                            "--watchlist",
+                            str(watchlist_path),
+                            "--state",
+                            str(state_path),
+                            "--epg-file",
+                            str(match_epg_path),
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                send_mock.assert_called_once()
+                after_alert = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(after_alert["last_heartbeat_at"], after_hb["last_heartbeat_at"])
+                self.assertNotEqual(after_alert["last_alert_at"], "2026-11-01T17:00:00+00:00")
 
 
 def dataclasses_replace_start(

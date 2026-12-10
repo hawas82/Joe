@@ -1,4 +1,6 @@
 {
+  "last_alert_at": null,
+  "last_heartbeat_at": null,
   "notified": {},
   "version": 1
 }

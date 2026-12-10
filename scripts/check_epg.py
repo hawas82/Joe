@@ -30,6 +30,7 @@ DEFAULT_WATCHLIST_PATH = Path("watchlist.json")
 DEFAULT_STATE_PATH = Path("state/notified.json")
 DEFAULT_TIMEZONE = "Europe/Warsaw"
 DEFAULT_RETENTION_DAYS = 30
+DEFAULT_HEARTBEAT_DAYS = 7
 DEDUP_TIME_TOLERANCE = timedelta(minutes=15)
 USER_AGENT = "Joe-EPG-Notifier/1.0 (+https://github.com/hawas82/Joe)"
 
@@ -71,6 +72,7 @@ class WatchlistConfig:
     timezone_name: str
     retention_days: int
     items: tuple[WatchItem, ...]
+    heartbeat_days: int = DEFAULT_HEARTBEAT_DAYS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -184,6 +186,16 @@ def load_watchlist(path: Path) -> WatchlistConfig:
     timezone_name = str(data.get("timezone") or DEFAULT_TIMEZONE)
     retention_days = int(data.get("retention_days") or DEFAULT_RETENTION_DAYS)
 
+    raw_heartbeat = data.get("heartbeat_days")
+    if raw_heartbeat is None:
+        heartbeat_days = DEFAULT_HEARTBEAT_DAYS
+    elif isinstance(raw_heartbeat, bool):
+        raise ValueError("heartbeat_days must be a non-negative integer.")
+    else:
+        heartbeat_days = int(raw_heartbeat)
+    if heartbeat_days < 0:
+        raise ValueError("heartbeat_days must be >= 0.")
+
     items: list[WatchItem] = []
     for raw_item in data.get("items", []):
         raw_years = raw_item.get("years")
@@ -227,6 +239,7 @@ def load_watchlist(path: Path) -> WatchlistConfig:
         timezone_name=timezone_name,
         retention_days=retention_days,
         items=tuple(items),
+        heartbeat_days=heartbeat_days,
     )
 
 
@@ -457,14 +470,86 @@ def scan_epg(
 
 def load_state(path: Path) -> dict[str, Any]:
     if not path.exists():
-        return {"version": 1, "notified": {}}
+        return {
+            "version": 1,
+            "last_alert_at": None,
+            "last_heartbeat_at": None,
+            "notified": {},
+        }
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        return {"version": 1, "notified": {}}
+        return {
+            "version": 1,
+            "last_alert_at": None,
+            "last_heartbeat_at": None,
+            "notified": {},
+        }
     notified = data.get("notified")
     if not isinstance(notified, dict):
         notified = {}
-    return {"version": int(data.get("version") or 1), "notified": dict(notified)}
+    return {
+        "version": int(data.get("version") or 1),
+        "last_alert_at": data.get("last_alert_at"),
+        "last_heartbeat_at": data.get("last_heartbeat_at"),
+        "notified": dict(notified),
+    }
+
+
+def _parse_optional_utc(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def get_last_contact_utc(state: dict[str, Any]) -> datetime | None:
+    """Return the newer of last_heartbeat_at and last_alert_at as UTC datetime."""
+    candidates = [
+        dt
+        for dt in (
+            _parse_optional_utc(state.get("last_heartbeat_at")),
+            _parse_optional_utc(state.get("last_alert_at")),
+        )
+        if dt is not None
+    ]
+    return max(candidates) if candidates else None
+
+
+def days_since_last_contact(
+    state: dict[str, Any],
+    *,
+    now_utc: datetime,
+    tz_name: str,
+) -> int | None:
+    """Calendar days elapsed in tz_name since last alert or heartbeat email."""
+    last_contact = get_last_contact_utc(state)
+    if last_contact is None:
+        return None
+    tz = ZoneInfo(tz_name)
+    now_local = now_utc.astimezone(tz)
+    last_local = last_contact.astimezone(tz)
+    return (now_local.date() - last_local.date()).days
+
+
+def is_heartbeat_due(
+    state: dict[str, Any],
+    *,
+    now_utc: datetime,
+    tz_name: str,
+    heartbeat_days: int,
+) -> bool:
+    """Return True when heartbeat is enabled and due by calendar date difference."""
+    if heartbeat_days <= 0:
+        return False
+    elapsed = days_since_last_contact(state, now_utc=now_utc, tz_name=tz_name)
+    if elapsed is None:
+        return True
+    return elapsed >= heartbeat_days
 
 
 def is_already_notified(match: BroadcastMatch, state: dict[str, Any]) -> bool:
@@ -494,6 +579,31 @@ def is_already_notified(match: BroadcastMatch, state: dict[str, Any]) -> bool:
     return False
 
 
+def _prune_notified(
+    notified: dict[str, Any],
+    *,
+    now_utc: datetime,
+    retention_days: int,
+) -> dict[str, Any]:
+    cutoff = now_utc.astimezone(timezone.utc) - timedelta(days=retention_days)
+    pruned: dict[str, Any] = {}
+    for key, entry in notified.items():
+        if not isinstance(entry, dict):
+            continue
+        start_iso = entry.get("start_utc")
+        if not start_iso:
+            pruned[key] = entry
+            continue
+        try:
+            entry_start = datetime.fromisoformat(str(start_iso)).astimezone(timezone.utc)
+        except ValueError:
+            pruned[key] = entry
+            continue
+        if entry_start >= cutoff:
+            pruned[key] = entry
+    return pruned
+
+
 def record_notified(
     state: dict[str, Any],
     matches: Iterable[BroadcastMatch],
@@ -501,7 +611,7 @@ def record_notified(
     now_utc: datetime,
     retention_days: int,
 ) -> dict[str, Any]:
-    """Return updated state with newly notified matches and expired old entries pruned."""
+    """Return updated state with newly notified matches, last_alert_at, and pruned old entries."""
     updated_notified = dict(state.get("notified", {}))
     now_iso = now_utc.astimezone(timezone.utc).isoformat()
 
@@ -516,24 +626,34 @@ def record_notified(
             "notified_at": now_iso,
         }
 
-    cutoff = now_utc.astimezone(timezone.utc) - timedelta(days=retention_days)
-    pruned: dict[str, Any] = {}
-    for key, entry in updated_notified.items():
-        if not isinstance(entry, dict):
-            continue
-        start_iso = entry.get("start_utc")
-        if not start_iso:
-            pruned[key] = entry
-            continue
-        try:
-            entry_start = datetime.fromisoformat(str(start_iso)).astimezone(timezone.utc)
-        except ValueError:
-            pruned[key] = entry
-            continue
-        if entry_start >= cutoff:
-            pruned[key] = entry
+    pruned = _prune_notified(updated_notified, now_utc=now_utc, retention_days=retention_days)
+    return {
+        "version": int(state.get("version") or 1),
+        "last_alert_at": now_iso,
+        "last_heartbeat_at": state.get("last_heartbeat_at"),
+        "notified": pruned,
+    }
 
-    return {"version": int(state.get("version") or 1), "notified": pruned}
+
+def record_heartbeat(
+    state: dict[str, Any],
+    *,
+    now_utc: datetime,
+    retention_days: int,
+) -> dict[str, Any]:
+    """Return updated state with last_heartbeat_at recorded and expired entries pruned."""
+    now_iso = now_utc.astimezone(timezone.utc).isoformat()
+    pruned = _prune_notified(
+        dict(state.get("notified", {})),
+        now_utc=now_utc,
+        retention_days=retention_days,
+    )
+    return {
+        "version": int(state.get("version") or 1),
+        "last_alert_at": state.get("last_alert_at"),
+        "last_heartbeat_at": now_iso,
+        "notified": pruned,
+    }
 
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
@@ -872,6 +992,104 @@ def build_test_email(
     return msg
 
 
+def build_heartbeat_email(
+    stats: EpgStats,
+    config: WatchlistConfig,
+    *,
+    smtp: SmtpConfig,
+    all_matches: Iterable[BroadcastMatch] = (),
+    tz_name: str | None = None,
+    now_utc: datetime | None = None,
+) -> EmailMessage:
+    """Build status email confirming script health when no new broadcasts were found."""
+    del now_utc  # kept for symmetric builder signature
+    effective_tz = tz_name or config.timezone_name
+    tz = ZoneInfo(effective_tz)
+    range_start = (
+        format_polish_dt(stats.min_start_utc, tz) if stats.min_start_utc else "brak danych"
+    )
+    range_end = (
+        format_polish_dt(stats.max_start_utc, tz) if stats.max_start_utc else "brak danych"
+    )
+    watchlist_names = ", ".join(item.name for item in config.items)
+    existing_matches = list(all_matches)
+
+    if config.heartbeat_days == 7:
+        subject = "[TV Monitor] Raport tygodniowy — skrypt działa (brak nowych emisji)"
+    else:
+        subject = (
+            f"[TV Monitor] Raport co {config.heartbeat_days} dni — skrypt działa "
+            "(brak nowych emisji)"
+        )
+
+    plain_lines = [
+        "Monitor ramówki TV działa poprawnie — skanowanie EPG zakończyło się bez błędów.",
+        "",
+        f"Źródło EPG:       {stats.source}",
+        f"Last-Modified:    {stats.last_modified or 'n/d'}",
+        f"Kanały w pliku:   {stats.channels_count}",
+        f"Audycje w pliku:  {stats.programmes_count}",
+        f"Zakres ramówki:   {range_start}  ->  {range_end}",
+        f"Monitorowane:     {watchlist_names}",
+        "Nowe trafienia:   0",
+    ]
+
+    existing_html = ""
+    if existing_matches:
+        plain_lines.append("")
+        plain_lines.append("Nadchodzące emisje już wcześniej zgłoszone:")
+        existing_items_html: list[str] = []
+        for m in existing_matches:
+            dt_str = format_polish_dt(m.start_utc, tz)
+            plain_lines.append(f"- {m.title} | {m.channel_name} | {dt_str}")
+            existing_items_html.append(
+                f"<li>{html.escape(m.title)} — <strong>{html.escape(m.channel_name)}</strong> "
+                f"({html.escape(dt_str)})</li>"
+            )
+        existing_html = (
+            "<p style='margin:14px 0 4px;font-weight:600;color:#1e293b;'>"
+            "Nadchodzące emisje już wcześniej zgłoszone:</p>"
+            f"<ul style='margin:4px 0 12px;color:#334155;'>{''.join(existing_items_html)}</ul>"
+        )
+
+    plain_lines.append("")
+    if config.heartbeat_days > 0:
+        next_note = (
+            f"Kolejny taki raport statusowy przyjdzie za {config.heartbeat_days} dni, "
+            "chyba że wcześniej pojawi się nowa emisja w ramówce."
+        )
+    else:
+        next_note = "Raport wygenerowany ręcznie (okresowe raporty są wyłączone)."
+    plain_lines.append(next_note)
+
+    html_body = (
+        "<!DOCTYPE html><html><body style='font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;"
+        "color:#0f172a;max-width:640px;margin:0 auto;padding:16px;'>"
+        "<h2 style='margin:0 0 8px;'>Monitor EPG działa poprawnie</h2>"
+        "<p style='color:#334155;'>Okresowe sprawdzenie ramówki TV nie wykazało nowych emisji "
+        "do zgłoszenia, a pobieranie danych z <code>epg.ovh</code> działa bez błędów.</p>"
+        "<ul style='line-height:1.6;color:#1e293b;'>"
+        f"<li><strong>Źródło EPG:</strong> {html.escape(stats.source)}</li>"
+        f"<li><strong>Last-Modified:</strong> {html.escape(stats.last_modified or 'n/d')}</li>"
+        f"<li><strong>Kanały / audycje:</strong> {stats.channels_count} / {stats.programmes_count}</li>"
+        f"<li><strong>Zakres ramówki:</strong> {html.escape(range_start)} &rarr; {html.escape(range_end)}</li>"
+        f"<li><strong>Monitorowane tytuły:</strong> {html.escape(watchlist_names)}</li>"
+        "<li><strong>Nowe trafienia:</strong> 0</li>"
+        "</ul>"
+        f"{existing_html}"
+        f"<p style='font-size:13px;color:#475569;'>{html.escape(next_note)}</p>"
+        "</body></html>"
+    )
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = smtp.email_from
+    msg["To"] = ", ".join(smtp.email_to)
+    msg.set_content("\n".join(plain_lines), charset="utf-8")
+    msg.add_alternative(html_body, subtype="html", charset="utf-8")
+    return msg
+
+
 def send_email(msg: EmailMessage, smtp: SmtpConfig, timeout: int = 30) -> None:
     """Send EmailMessage via SMTP_SSL (port 465) or SMTP + STARTTLS."""
     context = ssl.create_default_context()
@@ -895,6 +1113,7 @@ def write_step_summary(
     new_matches: list[BroadcastMatch],
     tz_name: str,
     mode_label: str,
+    heartbeat_note: str | None = None,
 ) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
@@ -913,8 +1132,10 @@ def write_step_summary(
         f"- **Zakres ramówki:** {range_start} → {range_end}",
         f"- **Wszystkie dopasowania:** {len(all_matches)}",
         f"- **Nowe do powiadomienia:** {len(new_matches)}",
-        "",
     ]
+    if heartbeat_note:
+        lines.append(f"- **Heartbeat:** {heartbeat_note}")
+    lines.append("")
 
     if new_matches:
         lines.append("### Nowe emisje")
@@ -963,7 +1184,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Download/parse EPG and send a [TEST] email without modifying state",
     )
+    parser.add_argument(
+        "--force-heartbeat",
+        action="store_true",
+        help="Force sending a status heartbeat email when there are no new matches",
+    )
     return parser.parse_args(argv)
+
+
+def _describe_heartbeat_status(
+    *,
+    config: WatchlistConfig,
+    elapsed_days: int | None,
+    heartbeat_due: bool,
+    forced: bool,
+) -> str:
+    if forced:
+        return "wymuszony (--force-heartbeat)"
+    if config.heartbeat_days <= 0:
+        return "wyłączony (heartbeat_days=0)"
+    if heartbeat_due:
+        if elapsed_days is None:
+            return "należny (pierwszy kontakt — brak wcześniejszego alertu/raportu)"
+        return f"należny (minęło {elapsed_days} dni, próg {config.heartbeat_days})"
+    assert elapsed_days is not None
+    remaining = max(0, config.heartbeat_days - elapsed_days)
+    return f"pominięty (minęło {elapsed_days} dni; kolejny raport za {remaining} dni)"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -994,6 +1240,21 @@ def main(argv: list[str] | None = None) -> int:
     state = load_state(args.state)
     new_matches = [m for m in all_matches if not is_already_notified(m, state)]
     tz = ZoneInfo(config.timezone_name)
+    elapsed_days = days_since_last_contact(
+        state, now_utc=now_utc, tz_name=config.timezone_name
+    )
+    heartbeat_due = args.force_heartbeat or is_heartbeat_due(
+        state,
+        now_utc=now_utc,
+        tz_name=config.timezone_name,
+        heartbeat_days=config.heartbeat_days,
+    )
+    heartbeat_note = _describe_heartbeat_status(
+        config=config,
+        elapsed_days=elapsed_days,
+        heartbeat_due=heartbeat_due,
+        forced=args.force_heartbeat,
+    )
 
     print(
         f"EPG scanned ({stats.source}): {stats.channels_count} channels, "
@@ -1032,6 +1293,8 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.dry_run:
+        if not new_matches:
+            print(f"[DRY-RUN] Heartbeat status: {heartbeat_note}.")
         print("[DRY-RUN] Skipping email and state update.")
         write_step_summary(
             stats=stats,
@@ -1039,17 +1302,52 @@ def main(argv: list[str] | None = None) -> int:
             new_matches=new_matches,
             tz_name=config.timezone_name,
             mode_label="dry-run",
+            heartbeat_note=heartbeat_note if not new_matches else None,
         )
         return 0
 
     if not new_matches:
-        print("No new broadcasts to notify. State left unchanged.")
+        if heartbeat_due:
+            assert smtp_cfg is not None
+            msg = build_heartbeat_email(
+                stats,
+                config,
+                smtp=smtp_cfg,
+                all_matches=all_matches,
+                tz_name=config.timezone_name,
+                now_utc=now_utc,
+            )
+            send_email(msg, smtp_cfg)
+            print(f"Heartbeat status email sent to {', '.join(smtp_cfg.email_to)}.")
+
+            updated_state = record_heartbeat(
+                state,
+                now_utc=now_utc,
+                retention_days=config.retention_days,
+            )
+            save_state(args.state, updated_state)
+            print(
+                f"Updated state saved to {args.state} "
+                f"(last_heartbeat_at={updated_state['last_heartbeat_at']})."
+            )
+            write_step_summary(
+                stats=stats,
+                all_matches=all_matches,
+                new_matches=new_matches,
+                tz_name=config.timezone_name,
+                mode_label="heartbeat-sent",
+                heartbeat_note=heartbeat_note,
+            )
+            return 0
+
+        print(f"No new broadcasts to notify. Heartbeat: {heartbeat_note}. State left unchanged.")
         write_step_summary(
             stats=stats,
             all_matches=all_matches,
             new_matches=new_matches,
             tz_name=config.timezone_name,
             mode_label="scheduled/normal",
+            heartbeat_note=heartbeat_note,
         )
         return 0
 
