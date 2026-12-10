@@ -1,0 +1,24 @@
+{
+  "epg_url": "https://epg.ovh/pltv.gz",
+  "timezone": "Europe/Warsaw",
+  "retention_days": 30,
+  "items": [
+    {
+      "id": "czekajac-na-joe",
+      "name": "Czekając na Joe (Touching the Void, 2003)",
+      "title_patterns": [
+        "czekajac na joe",
+        "touching the void"
+      ],
+      "desc_keywords": [
+        "siula grande",
+        "joe simpson"
+      ],
+      "years": [
+        2003,
+        2004
+      ],
+      "channels": []
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+name: Check EPG & Notify
+
+on:
+  schedule:
+    # 17:17 UTC = 18:17 CET / 19:17 CEST (po codziennej aktualizacji epg.ovh ok. 16:20 PL)
+    - cron: "17 17 * * *"
+  workflow_dispatch:
+    inputs:
+      test_email:
+        description: "Wyślij testowego maila weryfikującego konfigurację SMTP (bez zmiany state/notified.json)"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Tylko sprawdź ramówkę w logach (bez wysyłki e-maila i bez zapisu stanu)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: check-epg
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  check-epg:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check EPG and send email notifications
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          INPUT_TEST_EMAIL: ${{ inputs.test_email }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=()
+          if [ "$INPUT_TEST_EMAIL" = "true" ]; then
+            args+=(--test-email)
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 scripts/check_epg.py "${args[@]}"
+
+      - name: Commit and push updated state
+        if: inputs.test_email != true && inputs.dry_run != true
+        run: |
+          if git diff --quiet -- state/notified.json; then
+            echo "Brak zmian w state/notified.json — pomijam commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/notified.json
+          git commit -m "chore(state): zapisz wysłane powiadomienia EPG"
+          git pull --rebase origin main
+          git push
+
+      - name: Keep scheduled workflow active (60-day public repo inactivity protection)
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow enable check-epg.yml
